@@ -45,6 +45,7 @@ def get_gspread_client():
         )
         st.stop()
 
+@st.cache_resource
 def get_spreadsheet():
     client = get_gspread_client()
     spreadsheet_id = st.secrets["gsheets"]["spreadsheet_id"]
@@ -58,12 +59,22 @@ def get_or_create_worksheet(spreadsheet, title: str, headers: List[str]):
         ws.append_row(headers)
     return ws
 
+@st.cache_resource
 def init_sheets():
     ss = get_spreadsheet()
     get_or_create_worksheet(ss, "clients", ["id", "address", "name", "phone", "notes", "created_at"])
     get_or_create_worksheet(ss, "orders", ["id", "client_id", "address", "volume_m3", "amount", "scheduled_at", "status", "notes", "created_at"])
     get_or_create_worksheet(ss, "daily_settings", ["day_date", "capacities", "created_at"])
     return ss
+
+@st.cache_data(ttl=10)
+def get_sheet_records(worksheet_title: str):
+    """Короткий кэш чтения, чтобы не превышать лимит Google Sheets API."""
+    return init_sheets().worksheet(worksheet_title).get_all_records()
+
+def clear_sheet_cache():
+    """Сбрасываем кэш после любой записи, чтобы сразу видеть новые данные."""
+    get_sheet_records.clear()
 
 def now_kras():
     return datetime.now(TZ)
@@ -80,7 +91,7 @@ def parse_dt(s: str) -> datetime:
     return dt.astimezone(TZ)
 
 def next_id(ws) -> int:
-    records = ws.get_all_records()
+    records = get_sheet_records(ws.title)
     if not records:
         return 1
     ids = [int(r.get("id", 0) or 0) for r in records]
@@ -90,13 +101,13 @@ def next_id(ws) -> int:
 def get_all_clients_df() -> pd.DataFrame:
     ss = init_sheets()
     ws = ss.worksheet("clients")
-    records = ws.get_all_records()
+    records = get_sheet_records("clients")
     if not records:
         return pd.DataFrame(columns=["id", "address", "name", "phone", "notes", "created_at", "orders_count", "total_spent", "total_volume"])
     
     clients = pd.DataFrame(records)
     orders_ws = ss.worksheet("orders")
-    orders = pd.DataFrame(orders_ws.get_all_records())
+    orders = pd.DataFrame(get_sheet_records("orders"))
     
     if orders.empty:
         clients["orders_count"] = 0
@@ -119,31 +130,34 @@ def get_client_by_address(address: str) -> Optional[Dict]:
         return None
     ss = init_sheets()
     ws = ss.worksheet("clients")
-    for r in ws.get_all_records():
+    for r in get_sheet_records("clients"):
         if str(r.get("address", "")).strip() == address.strip():
-            orders = [o for o in ss.worksheet("orders").get_all_records() if o.get("client_id") == r["id"]]
+            orders = [o for o in get_sheet_records("orders") if o.get("client_id") == r["id"]]
             orders = sorted(orders, key=lambda x: x.get("scheduled_at", ""), reverse=True)[:5]
             return {"id": r["id"], "address": r["address"], "name": r.get("name"), "phone": r.get("phone"), "notes": r.get("notes"), "history": orders}
     return None
 
 def get_all_addresses() -> List[str]:
     ss = init_sheets()
-    return sorted([str(r["address"]) for r in ss.worksheet("clients").get_all_records() if r.get("address")])
+    return sorted([str(r["address"]) for r in get_sheet_records("clients") if r.get("address")])
 
 def get_or_create_client(address: str, name: str = None, phone: str = None) -> int:
     ss = init_sheets()
     ws = ss.worksheet("clients")
-    records = ws.get_all_records()
+    records = get_sheet_records("clients")
     for i, r in enumerate(records):
         if str(r.get("address", "")).strip() == address.strip():
             row_num = i + 2
             if name:
                 ws.update_cell(row_num, 3, name)
+                clear_sheet_cache()
             if phone:
                 ws.update_cell(row_num, 4, phone)
+                clear_sheet_cache()
             return int(r["id"])
     new_id = next_id(ws)
     ws.append_row([new_id, address.strip(), name or "", phone or "", "", now_kras().isoformat()])
+    clear_sheet_cache()
     return new_id
 
 # ==================== ЗАКАЗЫ ====================
@@ -153,11 +167,12 @@ def add_order(address: str, volume: float, amount: float, scheduled_at: datetime
     ws = ss.worksheet("orders")
     new_id = next_id(ws)
     ws.append_row([new_id, client_id, address.strip(), float(volume), float(amount), scheduled_at.isoformat(), "pending", notes or "", now_kras().isoformat()])
+    clear_sheet_cache()
     return new_id
 
 def get_orders_for_day(day: date, status: Optional[str] = None) -> pd.DataFrame:
     ss = init_sheets()
-    records = ss.worksheet("orders").get_all_records()
+    records = get_sheet_records("orders")
     if not records:
         return pd.DataFrame()
     df = pd.DataFrame(records)
@@ -170,7 +185,7 @@ def get_orders_for_day(day: date, status: Optional[str] = None) -> pd.DataFrame:
     df = df[df["scheduled_at"].apply(in_day)]
     if status:
         df = df[df["status"] == status]
-    clients = {int(c["id"]): c for c in ss.worksheet("clients").get_all_records()}
+    clients = {int(c["id"]): c for c in get_sheet_records("clients")}
     df["client_name"] = df["client_id"].apply(lambda x: clients.get(int(x), {}).get("name", ""))
     df["client_phone"] = df["client_id"].apply(lambda x: clients.get(int(x), {}).get("phone", ""))
     return df.sort_values("scheduled_at")
@@ -178,9 +193,10 @@ def get_orders_for_day(day: date, status: Optional[str] = None) -> pd.DataFrame:
 def update_order_status(order_id: int, status: str):
     ss = init_sheets()
     ws = ss.worksheet("orders")
-    for i, r in enumerate(ws.get_all_records()):
+    for i, r in enumerate(get_sheet_records("orders")):
         if int(r.get("id", 0)) == int(order_id):
             ws.update_cell(i + 2, 7, status)
+            clear_sheet_cache()
             break
 
 # ==================== ДНЕВНЫЕ НАСТРОЙКИ ====================
@@ -188,16 +204,18 @@ def set_daily_capacities(day: date, capacities: List[float]):
     ss = init_sheets()
     ws = ss.worksheet("daily_settings")
     day_str = day.isoformat()
-    for i, r in enumerate(ws.get_all_records()):
+    for i, r in enumerate(get_sheet_records("daily_settings")):
         if r.get("day_date") == day_str:
             ws.update_cell(i + 2, 2, json.dumps(capacities))
             ws.update_cell(i + 2, 3, now_kras().isoformat())
+            clear_sheet_cache()
             return
     ws.append_row([day_str, json.dumps(capacities), now_kras().isoformat()])
+    clear_sheet_cache()
 
 def get_daily_capacities(day: date) -> List[float]:
     ss = init_sheets()
-    for r in ss.worksheet("daily_settings").get_all_records():
+    for r in get_sheet_records("daily_settings"):
         if r.get("day_date") == day.isoformat():
             try:
                 return json.loads(r["capacities"])
@@ -468,7 +486,7 @@ ID таблицы — строка в URL между `/d/` и `/edit`.
         filter_status = st.selectbox("Статус", ["Все", "pending", "done", "cancelled"])
         days_back = st.slider("За последние N дней", 1, 90, 14)
         ss = init_sheets()
-        orders = ss.worksheet("orders").get_all_records()
+        orders = get_sheet_records("orders")
         if not orders:
             st.info("Заявок нет")
         else:
